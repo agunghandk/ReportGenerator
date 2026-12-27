@@ -1,5 +1,5 @@
 """
-Acquiscope Evaluation Report Generator - Desktop UI
+Oscilloscope Evaluation Report Generator - Desktop UI
 
 Tkinter/ttk desktop interface wrapping report_generator.py.
 
@@ -173,11 +173,11 @@ class RunRowState:
 
 
 class ReportGeneratorApp:
-    """Desktop GUI for generating Acquiscope Excel evaluation reports."""
+    """Desktop GUI for generating Excel evaluation reports from an Oscilloscope Acquisition App."""
 
     def __init__(self, root: tk.Tk, initial_folder: Path | None = None) -> None:
         self.root = root
-        self.root.title("Acquiscope Evaluation Report Generator")
+        self.root.title("Oscilloscope Evaluation Report Generator")
 
         screen_w = self.root.winfo_screenwidth()
         screen_h = self.root.winfo_screenheight()
@@ -244,7 +244,7 @@ class ReportGeneratorApp:
 
         # --- Title (Row 0) ---
         ttk.Label(
-            main, text="Acquiscope Evaluation Report Generator", style="Header.TLabel"
+            main, text="Oscilloscope Evaluation Report Generator", style="Header.TLabel"
         ).grid(row=0, column=0, sticky="w", pady=(0, 4))
 
         # --- 1. Folder Selection (Row 1) ---
