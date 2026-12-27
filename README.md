@@ -1,6 +1,6 @@
-# Acquiscope Evaluation Report Generator
+# Oscilloscope Evaluation Report Generator
 
-Generates formatted Excel evaluation reports (`.xlsx`) from an Acquiscope acquisition folder containing:
+Generates formatted Excel evaluation reports (`.xlsx`) from an Oscilloscope Acquisition App folder containing:
 
 - Measurement log workbook (`measurement_log.xlsx` with a `Measurement_Log` sheet, and optional `Metadata` sheet)
 - Acquisition manifest JSON (`acquisition_manifest.json`)
