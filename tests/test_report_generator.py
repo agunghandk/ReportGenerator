@@ -12,7 +12,7 @@ import report_generator as rg
 
 
 def _create_sample_folder(base: Path) -> tuple[Path, Path]:
-    """Create a synthetic Acquiscope folder for testing."""
+    """Create a synthetic Oscilloscope Acquisition App folder for testing."""
     log_path = base / "measurement_log.xlsx"
     wb = Workbook()
     ws = wb.worksheets[0]
