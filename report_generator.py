@@ -1,7 +1,7 @@
 """
-Acquiscope Evaluation Report Generator
+Oscilloscope Evaluation Report Generator
 
-Generates an Excel evaluation report (.xlsx) from an Acquiscope acquisition
+Generates an Excel evaluation report (.xlsx) from an Oscilloscope Acquisition App
 folder containing:
   - Measurement log workbook (e.g., measurement_log.xlsx with Measurement_Log sheet)
   - Acquisition manifest JSON (e.g., acquisition_manifest.json)
@@ -49,7 +49,7 @@ class ReportColumn:
 
     header: str
     role: str  # "vo" or "io"
-    measurement_type: str  # Must match Acquiscope Measurement_Log
+    measurement_type: str  # Must match Measurement_Log from Oscilloscope Acquisition App
     comparison: str | None = None  # "upper", "lower", or None (no judgment)
     default_unit: str = ""
 
@@ -252,7 +252,7 @@ def discover_acquisition_files(folder: Path) -> tuple[Path, Path | None]:
 
 def load_measurements(path: Path) -> MeasurementDataset:
     """
-    Read Acquiscope Measurement_Log (and optional Metadata sheet).
+    Read Measurement_Log (and optional Metadata sheet) from the Oscilloscope Acquisition App.
 
     Measurements are indexed by:
         (run, source_channel_upper, measurement_type_casefold)
@@ -352,7 +352,7 @@ def load_measurements(path: Path) -> MeasurementDataset:
 
 def read_manifest(manifest_path: Path | None) -> ManifestData:
     """
-    Read oscilloscope screenshot associations from the Acquiscope
+    Read oscilloscope screenshot associations from the Oscilloscope Acquisition App
     acquisition manifest JSON.
 
     Prevents path traversal outside the manifest's directory and deduplicates
@@ -1094,7 +1094,7 @@ def parse_criteria_arg(raw: str) -> tuple[str, float]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Generate an Excel evaluation report from Acquiscope acquisition files."
+        description="Generate an Excel evaluation report from Oscilloscope Acquisition App files."
     )
     parser.add_argument(
         "folder",
@@ -1149,7 +1149,7 @@ def main(argv: list[str] | None = None) -> int:
     interactive = args.runs is None or args.vo is None or args.io is None
 
     if interactive:
-        print("\n=== Acquiscope Evaluation Report Generator ===\n")
+        print("\n=== Oscilloscope Evaluation Report Generator ===\n")
 
     # 1. Resolve log & manifest paths
     if args.log is not None:
