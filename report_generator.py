@@ -1,0 +1,1303 @@
+"""
+Acquiscope Evaluation Report Generator
+
+Generates an Excel evaluation report (.xlsx) from an Acquiscope acquisition
+folder containing:
+  - Measurement log workbook (e.g., measurement_log.xlsx with Measurement_Log sheet)
+  - Acquisition manifest JSON (e.g., acquisition_manifest.json)
+  - Oscilloscope screenshot image files referenced by the manifest
+
+Features:
+  - Auto-discovers log file and manifest JSON inside a single folder.
+  - Associates measurement values and oscilloscope screenshots by Run number
+    via the acquisition manifest.
+  - Places measured values in a formatted table, editable Judgment Criteria
+    below the table, and formula-driven Judgment Result (OK / NG) below that
+    with dynamic conditional formatting.
+  - Embeds oscilloscope screenshots in rows of two side-by-side below the table.
+  - Writes a "Review Notes" sheet when any measurement or screenshot warnings occur.
+  - Supports both interactive terminal prompts and scriptable CLI flags.
+  - Never modifies the original acquisition files.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from openpyxl import Workbook, load_workbook
+from openpyxl.drawing.image import Image as ExcelImage
+from openpyxl.formatting.rule import CellIsRule
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.properties import PageSetupProperties
+
+# ============================================================
+# REPORT COLUMN CONFIGURATION
+# ============================================================
+
+
+@dataclass(frozen=True)
+class ReportColumn:
+    """Definition of one measurement column in the evaluation table."""
+
+    header: str
+    role: str  # "vo" or "io"
+    measurement_type: str  # Must match Acquiscope Measurement_Log
+    comparison: str | None = None  # "upper", "lower", or None (no judgment)
+    default_unit: str = ""
+
+
+COLUMNS: tuple[ReportColumn, ...] = (
+    ReportColumn("Vo Max", "vo", "Maximum", comparison="upper", default_unit="V"),
+    ReportColumn("Vo Min", "vo", "Minimum", comparison="lower", default_unit="V"),
+    ReportColumn("Io Max", "io", "Maximum", comparison="upper", default_unit="A"),
+    ReportColumn("Io Rated", "io", "Mean", comparison="upper", default_unit="A"),
+    ReportColumn("Io RMS", "io", "RMS", comparison=None, default_unit="A"),
+)
+
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg"}
+
+# Color palette (consistent navy/slate engineering report theme)
+COLOR_HEADER_BG = "17365D"
+COLOR_HEADER_FG = "FFFFFF"
+COLOR_META_BG = "F2F5F9"
+COLOR_TABLE_HEADER_BG = "DCEAF7"
+COLOR_ZEBRA_BG = "F9FBFD"
+COLOR_CRITERIA_BG = "FFF9E6"
+COLOR_CRITERIA_FG = "003399"
+COLOR_RESULT_BG = "EEF3F8"
+COLOR_OK_BG = "E2EFDA"
+COLOR_OK_FG = "1F6F3D"
+COLOR_NG_BG = "FCE4D6"
+COLOR_NG_FG = "9C0006"
+COLOR_BORDER = "8093A8"
+COLOR_BORDER_LIGHT = "C8D3DF"
+COLOR_WARN_FG = "9C0006"
+
+# Column widths tuned so:
+#   - Data table fits cleanly on 1 landscape/portrait page wide.
+#   - Left image anchor span (A:D = 63 chars ≈ 456 px) and right image anchor
+#     span (E:G = 57 chars ≈ 414 px) both fit a 405 px wide screenshot cleanly.
+COLUMN_WIDTHS: dict[str, float] = {
+    "A": 7,
+    "B": 22,
+    "C": 17,
+    "D": 17,
+    "E": 19,
+    "F": 19,
+    "G": 19,
+}
+
+DEFAULT_REPORT_TITLE = "Load Current and Output Voltage Evaluation Result"
+
+# Target screenshot bounding box (pixels)
+MAX_SCREENSHOT_WIDTH = 440
+MAX_SCREENSHOT_HEIGHT = 270
+SCREENSHOTS_PER_ROW = 2
+EXCEL_ROW_HEIGHT_PT = 15.0
+EXCEL_ROW_HEIGHT_PX = 20.0  # 15 pt at 96 DPI
+
+
+# ============================================================
+# DATA STRUCTURES
+# ============================================================
+
+
+@dataclass(frozen=True)
+class MeasurementRecord:
+    value: Any
+    unit: str
+    status: str
+
+
+@dataclass
+class MeasurementDataset:
+    records: dict[tuple[int, str, str], list[MeasurementRecord]]
+    channels: set[str]
+    runs: list[int]
+    metadata: dict[str, str]
+
+
+@dataclass(frozen=True)
+class RunAssignment:
+    run: int
+    condition: str
+
+
+@dataclass
+class ManifestData:
+    screenshots_by_run: dict[int, list[Path]]
+    saved_at_by_run: dict[int, str]
+    manifest_id: str | None
+
+
+# ============================================================
+# FOLDER AUTO-DISCOVERY
+# ============================================================
+
+
+def _find_log_in_dir(folder: Path) -> Path | None:
+    """Return the measurement log workbook directly inside `folder`, if unique."""
+    preferred_log = folder / "measurement_log.xlsx"
+    if preferred_log.is_file():
+        return preferred_log.resolve()
+
+    candidates: list[Path] = []
+    for path in sorted(folder.glob("*.xlsx")):
+        if path.name.startswith("~$"):
+            continue
+        try:
+            wb = load_workbook(path, read_only=True, data_only=True)
+            try:
+                if "Measurement_Log" in wb.sheetnames:
+                    candidates.append(path.resolve())
+            finally:
+                wb.close()
+        except Exception:
+            continue
+
+    if len(candidates) == 1:
+        return candidates[0]
+    if len(candidates) > 1:
+        names = ", ".join(p.name for p in candidates)
+        raise ValueError(
+            f"Multiple measurement log workbooks found in {folder}: {names}. "
+            "Specify one explicitly with --log."
+        )
+    return None
+
+
+def _find_manifest_in_dir(folder: Path) -> Path | None:
+    """Return the acquisition manifest JSON directly inside `folder`, if unique."""
+    preferred_manifest = folder / "acquisition_manifest.json"
+    if preferred_manifest.is_file():
+        return preferred_manifest.resolve()
+
+    manifest_candidates: list[Path] = []
+    for path in sorted(folder.glob("*.json")):
+        try:
+            with path.open("r", encoding="utf-8") as fh:
+                payload = json.load(fh)
+            if isinstance(payload, dict) and "save_events" in payload:
+                manifest_candidates.append(path.resolve())
+        except (OSError, json.JSONDecodeError):
+            continue
+
+    if len(manifest_candidates) == 1:
+        return manifest_candidates[0]
+    if len(manifest_candidates) > 1:
+        names = ", ".join(p.name for p in manifest_candidates)
+        raise ValueError(
+            f"Multiple manifest JSON files found in {folder}: {names}. "
+            "Specify one explicitly with --manifest."
+        )
+    return None
+
+
+def discover_acquisition_files(folder: Path) -> tuple[Path, Path | None]:
+    """
+    Discover the measurement log (.xlsx) and acquisition manifest (.json)
+    inside the given folder.
+
+    If no log is found directly in `folder`, checks immediate subfolders and
+    auto-selects when exactly one subfolder contains a measurement log.
+    Ignores Excel temporary lock files starting with '~$'.
+    """
+    if not folder.is_dir():
+        raise NotADirectoryError(f"Folder does not exist: {folder}")
+
+    log_path = _find_log_in_dir(folder)
+    if log_path is not None:
+        return log_path, _find_manifest_in_dir(folder)
+
+    # Fallback: check immediate child directories (common when a user selects
+    # the parent directory in a file browser dialog instead of e.g. 'output/').
+    sub_matches: list[Path] = []
+    for child in sorted(folder.iterdir()):
+        if not child.is_dir() or child.name.startswith(".") or child.name == "__pycache__":
+            continue
+        if _find_log_in_dir(child) is not None:
+            sub_matches.append(child)
+
+    if len(sub_matches) == 1:
+        target = sub_matches[0]
+        target_log = _find_log_in_dir(target)
+        assert target_log is not None
+        return target_log, _find_manifest_in_dir(target)
+
+    if len(sub_matches) > 1:
+        names = ", ".join(p.name for p in sub_matches)
+        raise FileNotFoundError(
+            f"No measurement log workbook found directly in {folder}, "
+            f"but found logs in multiple subfolders: {names}. "
+            "Please select one of those subfolders."
+        )
+
+    raise FileNotFoundError(
+        f"No measurement log workbook (with a 'Measurement_Log' sheet) found in {folder}."
+    )
+
+
+# ============================================================
+# MEASUREMENT LOG READER
+# ============================================================
+
+
+def load_measurements(path: Path) -> MeasurementDataset:
+    """
+    Read Acquiscope Measurement_Log (and optional Metadata sheet).
+
+    Measurements are indexed by:
+        (run, source_channel_upper, measurement_type_casefold)
+    """
+    wb = load_workbook(path, read_only=True, data_only=True)
+    try:
+        metadata: dict[str, str] = {}
+        if "Metadata" in wb.sheetnames:
+            meta_ws = wb["Metadata"]
+            meta_rows = meta_ws.iter_rows(values_only=True)
+            next(meta_rows, None)  # Header row (Field, Value)
+            for row in meta_rows:
+                if not row or len(row) < 2 or row[0] is None:
+                    continue
+                key = str(row[0]).strip()
+                val = "" if row[1] is None else str(row[1]).strip()
+                if key:
+                    metadata[key] = val
+
+        if "Measurement_Log" not in wb.sheetnames:
+            raise ValueError(f"Workbook has no Measurement_Log sheet: {path}")
+
+        ws = wb["Measurement_Log"]
+        rows = ws.iter_rows(values_only=True)
+        headers = next(rows, None)
+        if not headers:
+            raise ValueError("Measurement_Log sheet is empty.")
+
+        lookup = {
+            str(value).strip(): index
+            for index, value in enumerate(headers)
+            if value is not None
+        }
+
+        required = {"Run", "Source 1", "Measurement Type", "Value", "Unit", "Status"}
+        missing = required - lookup.keys()
+        if missing:
+            raise ValueError(
+                "Missing required log columns: " + ", ".join(sorted(missing))
+            )
+
+        def cell(row: tuple[Any, ...], name: str) -> Any:
+            idx = lookup[name]
+            return row[idx] if idx < len(row) else None
+
+        records: dict[tuple[int, str, str], list[MeasurementRecord]] = defaultdict(list)
+        channels: set[str] = set()
+
+        for row in rows:
+            run_value = cell(row, "Run")
+            source = cell(row, "Source 1")
+            measurement_type = cell(row, "Measurement Type")
+
+            if run_value is None or source is None or measurement_type is None:
+                continue
+            if isinstance(run_value, bool) or not isinstance(
+                run_value, (int, float, str)
+            ):
+                continue
+
+            try:
+                run = int(float(run_value)) if isinstance(run_value, str) else int(run_value)
+            except (ValueError, TypeError):
+                continue
+
+            source_name = str(source).strip().upper()
+            measurement_name = str(measurement_type).strip().casefold()
+            if not source_name or not measurement_name:
+                continue
+
+            channels.add(source_name)
+            value = cell(row, "Value")
+            unit = str(cell(row, "Unit") or "").strip()
+            status = str(cell(row, "Status") or "").strip()
+
+            key = (run, source_name, measurement_name)
+            records[key].append(MeasurementRecord(value=value, unit=unit, status=status))
+
+        if not records:
+            raise ValueError("No measurement records found in Measurement_Log.")
+
+        runs = sorted({key[0] for key in records})
+        return MeasurementDataset(
+            records=dict(records),
+            channels=channels,
+            runs=runs,
+            metadata=metadata,
+        )
+    finally:
+        wb.close()
+
+
+# ============================================================
+# SCREENSHOT MANIFEST READER
+# ============================================================
+
+
+def read_manifest(manifest_path: Path | None) -> ManifestData:
+    """
+    Read oscilloscope screenshot associations from the Acquiscope
+    acquisition manifest JSON.
+
+    Prevents path traversal outside the manifest's directory and deduplicates
+    repeated screenshot paths per run while preserving event order.
+    """
+    if manifest_path is None:
+        return ManifestData(screenshots_by_run={}, saved_at_by_run={}, manifest_id=None)
+
+    with manifest_path.open("r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Manifest JSON must be an object: {manifest_path}")
+
+    base_dir = manifest_path.parent.resolve()
+    screenshots: dict[int, list[Path]] = defaultdict(list)
+    seen_per_run: dict[int, set[Path]] = defaultdict(set)
+    saved_at_by_run: dict[int, str] = {}
+
+    for event in manifest.get("save_events", []):
+        if not isinstance(event, dict):
+            continue
+        try:
+            run = int(event["run"])
+        except (KeyError, ValueError, TypeError):
+            continue
+
+        saved_at = event.get("saved_at")
+        if saved_at and run not in saved_at_by_run:
+            saved_at_by_run[run] = str(saved_at)
+
+        for entry in event.get("files", []):
+            if not isinstance(entry, dict) or entry.get("type") != "screenshot":
+                continue
+
+            raw_rel = str(entry.get("path", "")).strip()
+            if not raw_rel:
+                continue
+
+            relative = Path(raw_rel)
+            if relative.is_absolute() or ".." in relative.parts:
+                continue
+
+            image_path = (base_dir / relative).resolve()
+            try:
+                image_path.relative_to(base_dir)
+            except ValueError:
+                continue
+
+            if (
+                image_path.is_file()
+                and image_path.suffix.lower() in IMAGE_SUFFIXES
+                and image_path not in seen_per_run[run]
+            ):
+                screenshots[run].append(image_path)
+                seen_per_run[run].add(image_path)
+
+    return ManifestData(
+        screenshots_by_run=dict(screenshots),
+        saved_at_by_run=saved_at_by_run,
+        manifest_id=manifest.get("manifest_id"),
+    )
+
+
+# ============================================================
+# MEASUREMENT VALUE LOOKUP & FORMATTING
+# ============================================================
+
+
+def lookup_value(
+    dataset: MeasurementDataset,
+    run: int,
+    channel: str,
+    measurement_type: str,
+    warnings: list[str],
+) -> tuple[int | float | None, str]:
+    """
+    Retrieve a single numeric measurement matching (run, channel, measurement_type).
+
+    Original numerical values (including oscilloscope sentinel values like 9.9E+37)
+    are preserved. Missing, duplicate, non-OK, or nonnumeric entries are left blank
+    and recorded in `warnings`.
+    """
+    key = (run, channel.upper(), measurement_type.casefold())
+    matches = dataset.records.get(key, [])
+
+    if not matches:
+        warnings.append(f"Run {run}, {channel} {measurement_type}: missing")
+        return None, ""
+
+    if len(matches) != 1:
+        warnings.append(
+            f"Run {run}, {channel} {measurement_type}: "
+            f"{len(matches)} matching records found; left blank"
+        )
+        return None, ""
+
+    rec = matches[0]
+
+    if rec.status.upper() != "OK":
+        warnings.append(
+            f"Run {run}, {channel} {measurement_type}: "
+            f"status {rec.status!r}; left blank"
+        )
+        return None, ""
+
+    if isinstance(rec.value, bool) or not isinstance(rec.value, (int, float)):
+        warnings.append(
+            f"Run {run}, {channel} {measurement_type}: "
+            f"nonnumeric value {rec.value!r}; left blank"
+        )
+        return None, ""
+
+    return rec.value, rec.unit
+
+
+def build_number_format(value: int | float | None, unit: str) -> str:
+    """
+    Build an Excel number format preserving unit labels cleanly.
+
+    Uses scientific notation for extreme values (e.g., Yokogawa 9.9E+37 sentinel)
+    so the cell displays legibly instead of overflowing to '###'.
+    """
+    escaped_unit = unit.replace('"', '""') if unit else ""
+    suffix = f' "{escaped_unit}"' if escaped_unit else ""
+
+    if value is not None and (abs(value) >= 1e9 or (0 < abs(value) < 1e-4)):
+        return f"0.00E+00{suffix}"
+
+    return f"0.###{suffix}"
+
+
+def detect_best_runs(
+    dataset: MeasurementDataset,
+    sources: dict[str, str],
+    columns: tuple[ReportColumn, ...] = COLUMNS,
+) -> list[int]:
+    """
+    Return runs that have at least one measurement matching any configured
+    (channel, measurement_type). If none match all, returns runs with the most matches.
+    """
+    scored: list[tuple[int, int]] = []
+    for run in dataset.runs:
+        hits = sum(
+            1
+            for col in columns
+            if (run, sources[col.role].upper(), col.measurement_type.casefold())
+            in dataset.records
+        )
+        if hits > 0:
+            scored.append((run, hits))
+
+    if not scored:
+        return []
+
+    max_hits = max(hits for _, hits in scored)
+    return [run for run, hits in scored if hits == max_hits]
+
+
+# ============================================================
+# EXCEL REPORT GENERATOR
+# ============================================================
+
+
+def generate_report(
+    log_path: Path,
+    output_path: Path,
+    sources: dict[str, str],
+    assignments: list[RunAssignment],
+    criteria: dict[str, float | None] | None = None,
+    manifest_path: Path | None = None,
+    *,
+    columns: tuple[ReportColumn, ...] = COLUMNS,
+    overwrite: bool = False,
+    screenshots_per_row: int = SCREENSHOTS_PER_ROW,
+    title: str = DEFAULT_REPORT_TITLE,
+) -> list[str]:
+    """
+    Generate the Excel evaluation report workbook.
+
+    Args:
+        log_path: Path to measurement_log.xlsx.
+        output_path: Target .xlsx report path.
+        sources: Mapping {"vo": "CH1", "io": "CH2"}.
+        assignments: Ordered list of RunAssignment(run, condition).
+        criteria: Optional dict mapping column header -> numeric limit (or None to leave blank).
+        manifest_path: Optional path to acquisition_manifest.json.
+        columns: Report column configuration tuple.
+        overwrite: Allow replacing an existing output file.
+        screenshots_per_row: Number of screenshots per row (default 2).
+        title: Report title banner text.
+
+    Returns:
+        List of warning strings (also written to "Review Notes" sheet if non-empty).
+    """
+    if not assignments:
+        raise ValueError("At least one run assignment is required.")
+    if screenshots_per_row < 1:
+        raise ValueError("screenshots_per_row must be >= 1.")
+    if output_path.suffix.lower() != ".xlsx":
+        raise ValueError("Output file must have .xlsx extension.")
+    if output_path.exists() and not overwrite:
+        raise FileExistsError(
+            f"Output already exists: {output_path}. Pass --overwrite to replace it."
+        )
+
+    normalized_sources = {k: v.strip().upper() for k, v in sources.items()}
+    criteria = criteria or {}
+
+    dataset = load_measurements(log_path)
+    unknown = [a.run for a in assignments if a.run not in dataset.runs]
+    if unknown:
+        raise ValueError(f"Runs not found in measurement log: {unknown}")
+
+    manifest_data = read_manifest(manifest_path)
+    warnings: list[str] = []
+
+    wb = Workbook()
+    ws = wb.worksheets[0]
+    ws.title = "Evaluation Results"
+    ws.sheet_view.showGridLines = False
+
+    total_cols = 2 + len(columns)
+    last_col_letter = get_column_letter(total_cols)
+
+    thin_side = Side(style="thin", color=COLOR_BORDER)
+    light_side = Side(style="thin", color=COLOR_BORDER_LIGHT)
+    med_side = Side(style="medium", color=COLOR_HEADER_BG)
+
+    # --------------------------------------------------------
+    # Title Banner (Row 1)
+    # --------------------------------------------------------
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=total_cols)
+    title_cell = ws.cell(row=1, column=1, value=title)
+    title_cell.font = Font(name="Calibri", size=16, bold=True, color=COLOR_HEADER_FG)
+    title_cell.alignment = Alignment(horizontal="center", vertical="center")
+    for c in range(1, total_cols + 1):
+        ws.cell(row=1, column=c).fill = PatternFill(
+            fill_type="solid", fgColor=COLOR_HEADER_BG
+        )
+    ws.row_dimensions[1].height = 32
+
+    # --------------------------------------------------------
+    # Metadata Bar (Row 2)
+    # --------------------------------------------------------
+    maker = dataset.metadata.get("Maker", "")
+    model = dataset.metadata.get("Model", "")
+    serial = dataset.metadata.get("Serial Number", "")
+    instrument = " ".join(part for part in (maker, model) if part).strip()
+    if serial:
+        instrument = f"{instrument} (S/N: {serial})" if instrument else f"S/N: {serial}"
+
+    meta_items = [
+        (1, 2, f"Vo: {normalized_sources['vo']}   |   Io: {normalized_sources['io']}"),
+        (3, 5, f"Instrument: {instrument}" if instrument else "Source: Measurement_Log"),
+        (6, total_cols, f"Log: {log_path.name}"),
+    ]
+    for start_c, end_c, text in meta_items:
+        if start_c <= total_cols:
+            clamped_end = min(end_c, total_cols)
+            if clamped_end > start_c:
+                ws.merge_cells(
+                    start_row=2, start_column=start_c, end_row=2, end_column=clamped_end
+                )
+            cell = ws.cell(row=2, column=start_c, value=text)
+            cell.font = Font(name="Calibri", size=10, color="334155")
+            cell.alignment = Alignment(
+                horizontal="left" if start_c < 6 else "right", vertical="center"
+            )
+    for c in range(1, total_cols + 1):
+        meta_cell = ws.cell(row=2, column=c)
+        meta_cell.fill = PatternFill(fill_type="solid", fgColor=COLOR_META_BG)
+        meta_cell.border = Border(bottom=light_side)
+    ws.row_dimensions[2].height = 22
+    ws.row_dimensions[3].height = 10
+
+    # --------------------------------------------------------
+    # Table Headers (Row 4)
+    # --------------------------------------------------------
+    header_row = 4
+    headers = ["No.", "Evaluation Condition"] + [col.header for col in columns]
+    for col_idx, label in enumerate(headers, start=1):
+        cell = ws.cell(row=header_row, column=col_idx, value=label)
+        cell.fill = PatternFill(fill_type="solid", fgColor=COLOR_TABLE_HEADER_BG)
+        cell.font = Font(name="Calibri", size=11, bold=True, color=COLOR_HEADER_BG)
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = Border(
+            top=med_side,
+            bottom=med_side,
+            left=light_side if col_idx > 1 else thin_side,
+            right=thin_side if col_idx == total_cols else light_side,
+        )
+    ws.row_dimensions[header_row].height = 26
+
+    # --------------------------------------------------------
+    # Measurement Rows (Rows 5 .. 4 + N)
+    # --------------------------------------------------------
+    first_data_row = header_row + 1
+    detected_units: dict[int, str] = {}
+
+    for number, assignment in enumerate(assignments, start=1):
+        excel_row = first_data_row + number - 1
+        row_fill = PatternFill(
+            fill_type="solid",
+            fgColor=COLOR_ZEBRA_BG if number % 2 == 0 else "FFFFFF",
+        )
+
+        no_cell = ws.cell(row=excel_row, column=1, value=number)
+        no_cell.alignment = Alignment(horizontal="center", vertical="center")
+        no_cell.font = Font(name="Calibri", size=10)
+        no_cell.fill = row_fill
+
+        cond_cell = ws.cell(row=excel_row, column=2, value=assignment.condition)
+        cond_cell.alignment = Alignment(horizontal="left", vertical="center")
+        cond_cell.font = Font(name="Calibri", size=10)
+        cond_cell.fill = row_fill
+
+        for offset, col_def in enumerate(columns):
+            col_idx = 3 + offset
+            channel = normalized_sources[col_def.role]
+            value, unit = lookup_value(
+                dataset=dataset,
+                run=assignment.run,
+                channel=channel,
+                measurement_type=col_def.measurement_type,
+                warnings=warnings,
+            )
+
+            if unit and col_idx not in detected_units:
+                detected_units[col_idx] = unit
+
+            val_cell = ws.cell(row=excel_row, column=col_idx, value=value)
+            val_cell.font = Font(name="Calibri", size=10)
+            val_cell.fill = row_fill
+            val_cell.alignment = Alignment(horizontal="right", vertical="center")
+
+            if value is not None:
+                val_cell.number_format = build_number_format(
+                    value, unit or col_def.default_unit
+                )
+
+        for col_idx in range(1, total_cols + 1):
+            ws.cell(row=excel_row, column=col_idx).border = Border(
+                bottom=light_side,
+                left=light_side if col_idx > 1 else thin_side,
+                right=thin_side if col_idx == total_cols else light_side,
+            )
+        ws.row_dimensions[excel_row].height = 22
+
+    last_data_row = first_data_row + len(assignments) - 1
+    criteria_row = last_data_row + 1
+    judgment_row = last_data_row + 2
+
+    # --------------------------------------------------------
+    # Judgment Criteria Row (Editable user input)
+    # --------------------------------------------------------
+    ws.cell(row=criteria_row, column=1, value="").fill = PatternFill(
+        fill_type="solid", fgColor=COLOR_CRITERIA_BG
+    )
+    crit_label = ws.cell(row=criteria_row, column=2, value="Judgment Criteria")
+    crit_label.font = Font(name="Calibri", size=10, bold=True, color=COLOR_HEADER_BG)
+    crit_label.alignment = Alignment(horizontal="left", vertical="center")
+    crit_label.fill = PatternFill(fill_type="solid", fgColor=COLOR_CRITERIA_BG)
+
+    # --------------------------------------------------------
+    # Judgment Result Row (Excel formula comparing data vs criteria)
+    # --------------------------------------------------------
+    ws.cell(row=judgment_row, column=1, value="").fill = PatternFill(
+        fill_type="solid", fgColor=COLOR_RESULT_BG
+    )
+    judg_label = ws.cell(row=judgment_row, column=2, value="Judgment Result")
+    judg_label.font = Font(name="Calibri", size=10, bold=True, color=COLOR_HEADER_BG)
+    judg_label.alignment = Alignment(horizontal="left", vertical="center")
+    judg_label.fill = PatternFill(fill_type="solid", fgColor=COLOR_RESULT_BG)
+
+    expected_count = len(assignments)
+    judged_col_letters: list[str] = []
+
+    for offset, col_def in enumerate(columns):
+        col_idx = 3 + offset
+        col_letter = get_column_letter(col_idx)
+        crit_cell = ws.cell(row=criteria_row, column=col_idx)
+        res_cell = ws.cell(row=judgment_row, column=col_idx)
+
+        crit_cell.fill = PatternFill(fill_type="solid", fgColor=COLOR_CRITERIA_BG)
+        res_cell.fill = PatternFill(fill_type="solid", fgColor=COLOR_RESULT_BG)
+
+        if col_def.comparison is None:
+            crit_cell.value = None
+            res_cell.value = None
+            crit_cell.alignment = Alignment(horizontal="center", vertical="center")
+            res_cell.alignment = Alignment(horizontal="center", vertical="center")
+            continue
+
+        unit = detected_units.get(col_idx, col_def.default_unit)
+        limit_value = criteria.get(col_def.header)
+        if limit_value is not None:
+            crit_cell.value = limit_value
+        crit_cell.number_format = build_number_format(limit_value, unit)
+        crit_cell.font = Font(name="Calibri", size=10, bold=True, color=COLOR_CRITERIA_FG)
+        crit_cell.alignment = Alignment(horizontal="right", vertical="center")
+
+        data_range = f"{col_letter}{first_data_row}:{col_letter}{last_data_row}"
+        crit_ref = f"{col_letter}{criteria_row}"
+
+        if col_def.comparison == "lower":
+            compare_expr = f"MIN({data_range})>{crit_ref}"
+        else:
+            compare_expr = f"MAX({data_range})<{crit_ref}"
+
+        # Leave result blank if the user has not yet entered a criteria value.
+        formula = (
+            f'=IF({crit_ref}="","",'
+            f'IF(COUNT({data_range})<>{expected_count},"NG",'
+            f'IF({compare_expr},"OK","NG")))'
+        )
+        res_cell.value = formula
+        res_cell.font = Font(name="Calibri", size=10, bold=True)
+        res_cell.alignment = Alignment(horizontal="center", vertical="center")
+        judged_col_letters.append(col_letter)
+
+    # Borders for criteria & result rows
+    for row_num, top_side, bottom_side in (
+        (criteria_row, thin_side, light_side),
+        (judgment_row, light_side, med_side),
+    ):
+        ws.row_dimensions[row_num].height = 24
+        for col_idx in range(1, total_cols + 1):
+            ws.cell(row=row_num, column=col_idx).border = Border(
+                top=top_side,
+                bottom=bottom_side,
+                left=light_side if col_idx > 1 else thin_side,
+                right=thin_side if col_idx == total_cols else light_side,
+            )
+
+    # Conditional formatting for OK / NG dynamic coloring
+    if judged_col_letters:
+        first_j = judged_col_letters[0]
+        last_j = judged_col_letters[-1]
+        judg_range = f"{first_j}{judgment_row}:{last_j}{judgment_row}"
+        ws.conditional_formatting.add(
+            judg_range,
+            CellIsRule(
+                operator="equal",
+                formula=['"OK"'],
+                fill=PatternFill(fill_type="solid", fgColor=COLOR_OK_BG),
+                font=Font(name="Calibri", size=10, bold=True, color=COLOR_OK_FG),
+            ),
+        )
+        ws.conditional_formatting.add(
+            judg_range,
+            CellIsRule(
+                operator="equal",
+                formula=['"NG"'],
+                fill=PatternFill(fill_type="solid", fgColor=COLOR_NG_BG),
+                font=Font(name="Calibri", size=10, bold=True, color=COLOR_NG_FG),
+            ),
+        )
+
+    # Helper note right below the judgment table
+    note_row = judgment_row + 1
+    ws.merge_cells(start_row=note_row, start_column=1, end_row=note_row, end_column=total_cols)
+    note_text = (
+        "Note: Enter or edit yellow cells in 'Judgment Criteria' to update 'Judgment Result' automatically. "
+        "Upper limits pass when MAX < Criteria; Vo Min passes when MIN > Criteria."
+    )
+    note_cell = ws.cell(row=note_row, column=1, value=note_text)
+    note_cell.font = Font(name="Calibri", size=8.5, italic=True, color="64748B")
+    note_cell.alignment = Alignment(horizontal="left", vertical="center")
+    ws.row_dimensions[note_row].height = 16
+
+    # --------------------------------------------------------
+    # Column Widths & Print Setup
+    # --------------------------------------------------------
+    for col_letter, width in COLUMN_WIDTHS.items():
+        ws.column_dimensions[col_letter].width = width
+    # Default width for any extra columns beyond G
+    for col_idx in range(8, total_cols + 1):
+        ws.column_dimensions[get_column_letter(col_idx)].width = 17
+
+    ws.print_options.horizontalCentered = True
+    ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+
+    # --------------------------------------------------------
+    # Oscilloscope Screenshots (2 per row below the table)
+    # --------------------------------------------------------
+    if manifest_path is not None:
+        image_row = judgment_row + 3
+        ws.merge_cells(
+            start_row=image_row,
+            start_column=1,
+            end_row=image_row,
+            end_column=total_cols,
+        )
+        section_cell = ws.cell(row=image_row, column=1, value="Evaluation Waveforms")
+        section_cell.font = Font(name="Calibri", size=13, bold=True, color=COLOR_HEADER_BG)
+        section_cell.alignment = Alignment(horizontal="left", vertical="center")
+        for c in range(1, total_cols + 1):
+            ws.cell(row=image_row, column=c).border = Border(bottom=med_side)
+        ws.row_dimensions[image_row].height = 24
+
+        image_row += 2
+
+        screenshot_items: list[tuple[int, str, Path]] = []
+        for assignment in assignments:
+            candidates = manifest_data.screenshots_by_run.get(assignment.run, [])
+            if not candidates:
+                warnings.append(
+                    f"Run {assignment.run} ({assignment.condition}): "
+                    "no screenshot associated in manifest"
+                )
+                continue
+            for img_path in candidates:
+                screenshot_items.append((assignment.run, assignment.condition, img_path))
+
+        anchor_columns = [1, 5] if screenshots_per_row == 2 else [
+            1 + i * max(1, total_cols // screenshots_per_row)
+            for i in range(screenshots_per_row)
+        ]
+
+        if not screenshot_items:
+            ws.cell(
+                row=image_row,
+                column=1,
+                value="No oscilloscope screenshots found in manifest for the selected runs.",
+            ).font = Font(name="Calibri", size=10, italic=True, color="64748B")
+        else:
+            fig_number = 0
+            for start_idx in range(0, len(screenshot_items), screenshots_per_row):
+                row_group = screenshot_items[start_idx : start_idx + screenshots_per_row]
+                max_height = 0
+                pending_captions: list[tuple[int, int, str]] = []
+
+                for pos, (run, condition, img_path) in enumerate(row_group):
+                    col_num = anchor_columns[pos]
+                    col_letter = get_column_letter(col_num)
+                    if screenshots_per_row == 2:
+                        end_col = 4 if pos == 0 else total_cols
+                    else:
+                        end_col = (
+                            anchor_columns[pos + 1] - 1
+                            if pos + 1 < len(anchor_columns)
+                            else total_cols
+                        )
+
+                    try:
+                        xl_img = ExcelImage(str(img_path))
+                        scale = min(
+                            MAX_SCREENSHOT_WIDTH / xl_img.width,
+                            MAX_SCREENSHOT_HEIGHT / xl_img.height,
+                            1.0,
+                        )
+                        xl_img.width = max(1, round(xl_img.width * scale))
+                        xl_img.height = max(1, round(xl_img.height * scale))
+                        ws.add_image(xl_img, f"{col_letter}{image_row}")
+                        max_height = max(max_height, xl_img.height)
+                    except (OSError, ValueError, TypeError) as exc:
+                        warnings.append(f"Could not embed {img_path.name}: {exc}")
+                        continue
+
+                    fig_number += 1
+                    pending_captions.append(
+                        (col_num, end_col, f"Fig {fig_number}. {condition}")
+                    )
+
+                # Reserve explicit row heights so captions sit consistently below
+                # the screenshots in both Excel and LibreOffice Calc.
+                if max_height > 0:
+                    img_row_span = math.ceil(max_height / EXCEL_ROW_HEIGHT_PX)
+                    for r in range(image_row, image_row + img_row_span):
+                        ws.row_dimensions[r].height = EXCEL_ROW_HEIGHT_PT
+                    caption_row = image_row + img_row_span
+                else:
+                    caption_row = image_row
+
+                ws.row_dimensions[caption_row].height = 20
+                for start_col, end_col, caption_text in pending_captions:
+                    if end_col > start_col:
+                        ws.merge_cells(
+                            start_row=caption_row,
+                            start_column=start_col,
+                            end_row=caption_row,
+                            end_column=end_col,
+                        )
+                    caption_cell = ws.cell(
+                        row=caption_row,
+                        column=start_col,
+                        value=caption_text,
+                    )
+                    caption_cell.font = Font(
+                        name="Calibri", size=10, bold=True, color=COLOR_HEADER_BG
+                    )
+                    caption_cell.alignment = Alignment(
+                        horizontal="center", vertical="center"
+                    )
+
+                image_row = caption_row + 2
+
+    # --------------------------------------------------------
+    # Review Notes Sheet (only created when warnings exist)
+    # --------------------------------------------------------
+    if warnings:
+        notes_ws = wb.create_sheet("Review Notes")
+        notes_ws.column_dimensions["A"].width = 110
+        title_note = notes_ws.cell(
+            row=1, column=1, value="Review before using this report"
+        )
+        title_note.font = Font(name="Calibri", size=12, bold=True, color=COLOR_WARN_FG)
+        title_note.fill = PatternFill(fill_type="solid", fgColor=COLOR_NG_BG)
+        notes_ws.row_dimensions[1].height = 24
+        for row_idx, warning in enumerate(warnings, start=2):
+            notes_ws.cell(row=row_idx, column=1, value=warning).font = Font(
+                name="Calibri", size=10
+            )
+
+    # --------------------------------------------------------
+    # Save Workbook
+    # --------------------------------------------------------
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(output_path)
+    return warnings
+
+
+# ============================================================
+# INTERACTIVE TERMINAL HELPERS
+# ============================================================
+
+
+def ask_path(prompt: str, *, must_be_dir: bool = False, suffix: str | None = None) -> Path:
+    while True:
+        raw = input(prompt).strip().strip('"').strip("'")
+        path = Path(raw).expanduser()
+        if must_be_dir and path.is_dir():
+            return path.resolve()
+        if not must_be_dir and path.is_file() and (
+            suffix is None or path.suffix.lower() == suffix
+        ):
+            return path.resolve()
+        if must_be_dir:
+            print("Please enter an existing directory path.")
+        else:
+            print(f"Please enter an existing {suffix or ''} file path.")
+
+
+def ask_channel(label: str, available: set[str], default: str | None = None) -> str:
+    sorted_ch = sorted(available)
+    channel_list = ", ".join(sorted_ch)
+    hint = f" [{default}]" if default and default in available else ""
+    while True:
+        raw = input(f"{label} source ({channel_list}){hint}: ").strip().upper()
+        if not raw and default and default in available:
+            return default
+        if raw in available:
+            return raw
+        print("Select one of the channels listed above.")
+
+
+def ask_assignments(
+    runs: list[int], suggested_runs: list[int] | None = None
+) -> list[RunAssignment]:
+    print("\nAvailable runs:", ", ".join(map(str, runs)))
+    if suggested_runs:
+        print(
+            "Runs matching Vo/Io columns:",
+            ", ".join(map(str, suggested_runs)),
+        )
+    print("Enter one evaluation condition per run. Press Enter on blank run to finish.")
+
+    selected: list[RunAssignment] = []
+    used: set[int] = set()
+
+    while True:
+        raw = input("\nRun number (blank to finish): ").strip()
+        if not raw:
+            if selected:
+                return selected
+            print("Assign at least one run.")
+            continue
+
+        try:
+            run = int(raw)
+        except ValueError:
+            print("Run must be an integer.")
+            continue
+
+        if run not in runs:
+            print("Run is not available.")
+            continue
+        if run in used:
+            print("Run is already assigned.")
+            continue
+
+        condition = input("Evaluation condition: ").strip()
+        if not condition:
+            print("Evaluation condition cannot be blank.")
+            continue
+
+        selected.append(RunAssignment(run=run, condition=condition))
+        used.add(run)
+
+
+def ask_optional_float(prompt: str) -> float | None:
+    while True:
+        raw = input(prompt).strip()
+        if not raw:
+            return None
+        try:
+            return float(raw)
+        except ValueError:
+            print("Enter a number or leave blank to fill in Excel later.")
+
+
+# ============================================================
+# CLI PARSING
+# ============================================================
+
+
+def parse_assignment_arg(raw: str) -> RunAssignment:
+    """Parse 'RUN:CONDITION' (e.g., '24:Ready Mode')."""
+    if ":" not in raw:
+        raise ValueError(f"Invalid --run format {raw!r}; expected RUN:CONDITION.")
+    run_str, condition = raw.split(":", 1)
+    run = int(run_str.strip())
+    condition = condition.strip()
+    if not condition:
+        raise ValueError(f"Condition cannot be empty in --run {raw!r}.")
+    return RunAssignment(run=run, condition=condition)
+
+
+def parse_criteria_arg(raw: str) -> tuple[str, float]:
+    """Parse 'COLUMN=VALUE' (e.g., 'Vo Max=44.1')."""
+    if "=" not in raw:
+        raise ValueError(f"Invalid --criteria format {raw!r}; expected COLUMN=VALUE.")
+    name, val_str = raw.split("=", 1)
+    return name.strip(), float(val_str.strip())
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Generate an Excel evaluation report from Acquiscope acquisition files."
+    )
+    parser.add_argument(
+        "folder",
+        nargs="?",
+        type=Path,
+        help="Folder containing measurement_log.xlsx, acquisition_manifest.json, and screenshots.",
+    )
+    parser.add_argument("--log", type=Path, help="Explicit path to measurement log (.xlsx).")
+    parser.add_argument(
+        "--manifest", type=Path, help="Explicit path to acquisition manifest (.json)."
+    )
+    parser.add_argument(
+        "--no-manifest", action="store_true", help="Skip reading manifest and screenshots."
+    )
+    parser.add_argument("--output", "-o", type=Path, help="Output Excel file path (.xlsx).")
+    parser.add_argument("--vo", help="Oscilloscope channel for Vo (e.g., CH1).")
+    parser.add_argument("--io", help="Oscilloscope channel for Io (e.g., CH2).")
+    parser.add_argument(
+        "--run",
+        dest="runs",
+        action="append",
+        help="Run assignment in RUN:CONDITION format (repeatable).",
+    )
+    parser.add_argument(
+        "--criteria",
+        action="append",
+        help="Judgment criteria in COLUMN=VALUE format (repeatable, optional).",
+    )
+    parser.add_argument(
+        "--title",
+        default=DEFAULT_REPORT_TITLE,
+        help="Report title shown in the banner row.",
+    )
+    parser.add_argument(
+        "--overwrite", action="store_true", help="Overwrite output file if it exists."
+    )
+    parser.add_argument(
+        "--gui", action="store_true", help="Launch the desktop UI (Tkinter)."
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.gui:
+        import report_generator_gui
+
+        return report_generator_gui.main(initial_folder=args.folder)
+
+    interactive = args.runs is None or args.vo is None or args.io is None
+
+    if interactive:
+        print("\n=== Acquiscope Evaluation Report Generator ===\n")
+
+    # 1. Resolve log & manifest paths
+    if args.log is not None:
+        log_path = args.log.expanduser().resolve()
+        manifest_path: Path | None = (
+            None
+            if args.no_manifest
+            else (
+                args.manifest.expanduser().resolve()
+                if args.manifest is not None
+                else None
+            )
+        )
+        if manifest_path is None and not args.no_manifest:
+            sibling = log_path.parent / "acquisition_manifest.json"
+            if sibling.is_file():
+                manifest_path = sibling
+    elif args.folder is not None:
+        folder = args.folder.expanduser().resolve()
+        log_path, discovered_manifest = discover_acquisition_files(folder)
+        manifest_path = (
+            None
+            if args.no_manifest
+            else (
+                args.manifest.expanduser().resolve()
+                if args.manifest is not None
+                else discovered_manifest
+            )
+        )
+    else:
+        folder = ask_path("Acquisition folder path: ", must_be_dir=True)
+        log_path, manifest_path = discover_acquisition_files(folder)
+        print(f"Found measurement log: {log_path.name}")
+        if manifest_path:
+            print(f"Found manifest JSON:   {manifest_path.name}")
+        else:
+            print("No manifest JSON found (screenshots will be skipped).")
+
+    if manifest_path is not None and (
+        not manifest_path.is_file() or manifest_path.suffix.lower() != ".json"
+    ):
+        raise FileNotFoundError(f"Invalid manifest path: {manifest_path}")
+
+    dataset = load_measurements(log_path)
+
+    # 2. Resolve channel sources
+    vo = (
+        args.vo.strip().upper()
+        if args.vo
+        else ask_channel("Vo", dataset.channels, default="CH1")
+    )
+    io = (
+        args.io.strip().upper()
+        if args.io
+        else ask_channel("Io", dataset.channels, default="CH2")
+    )
+    sources = {"vo": vo, "io": io}
+
+    # 3. Resolve run assignments
+    if args.runs:
+        assignments = [parse_assignment_arg(item) for item in args.runs]
+    else:
+        suggested = detect_best_runs(dataset, sources)
+        assignments = ask_assignments(dataset.runs, suggested_runs=suggested)
+
+    # 4. Resolve judgment criteria (optional — blank leaves editable cells for Excel)
+    criteria: dict[str, float | None] = {}
+    if args.criteria:
+        valid_headers = {c.header for c in COLUMNS if c.comparison is not None}
+        for item in args.criteria:
+            name, value = parse_criteria_arg(item)
+            if name not in valid_headers:
+                raise ValueError(
+                    f"Unknown criteria column {name!r}. "
+                    f"Valid choices: {', '.join(sorted(valid_headers))}"
+                )
+            criteria[name] = value
+    elif interactive:
+        print("\n=== Judgment Criteria (press Enter to leave blank for Excel input) ===")
+        for col in COLUMNS:
+            if col.comparison is None:
+                continue
+            limit_kind = "lower limit" if col.comparison == "lower" else "upper limit"
+            criteria[col.header] = ask_optional_float(
+                f"{col.header} {limit_kind} ({col.default_unit}): "
+            )
+
+    # 5. Resolve output path
+    if args.output is not None:
+        output_path = args.output.expanduser().resolve()
+    elif interactive:
+        default_out = log_path.with_name("evaluation_report.xlsx")
+        raw_out = input(
+            f"\nOutput Excel path [blank = {default_out.name} beside log]: "
+        ).strip().strip('"').strip("'")
+        output_path = Path(raw_out).expanduser().resolve() if raw_out else default_out
+    else:
+        output_path = log_path.with_name("evaluation_report.xlsx")
+
+    overwrite = args.overwrite
+    if interactive and output_path.exists() and not overwrite:
+        ans = input(
+            f"\n{output_path.name} already exists. Overwrite? [y/N]: "
+        ).strip().lower()
+        if ans == "y":
+            overwrite = True
+        else:
+            print("Report generation cancelled.")
+            return 0
+
+    # 6. Confirm in interactive mode
+    if interactive:
+        print("\n=== Report Configuration ===")
+        print(f"Measurement Log: {log_path}")
+        print(f"Manifest JSON:   {manifest_path or '(skipped)'}")
+        print(f"Vo Source: {vo}   |   Io Source: {io}")
+        print("Run Associations:")
+        for item in assignments:
+            print(f"  Run {item.run} -> {item.condition}")
+        print(f"Output: {output_path}")
+        if input("\nGenerate report? [y/N]: ").strip().lower() != "y":
+            print("Report generation cancelled.")
+            return 0
+
+    # 7. Generate report
+    warnings = generate_report(
+        log_path=log_path,
+        output_path=output_path,
+        sources=sources,
+        assignments=assignments,
+        criteria=criteria,
+        manifest_path=manifest_path,
+        overwrite=overwrite,
+        title=args.title,
+    )
+
+    print("\n=== Report Generation Complete ===")
+    print(f"Report created: {output_path}")
+    print(f"Review notes:   {len(warnings)}")
+    for warning in warnings:
+        print(f" - {warning}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        print(f"\nError: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
