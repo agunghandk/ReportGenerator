@@ -36,6 +36,7 @@ from openpyxl.drawing.image import Image as ExcelImage
 from openpyxl.formatting.rule import CellIsRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.page import PageMargins
 from openpyxl.worksheet.properties import PageSetupProperties
 
 # ============================================================
@@ -123,6 +124,18 @@ class MeasurementDataset:
     channels: set[str]
     runs: list[int]
     metadata: dict[str, str]
+    conditions_by_run: dict[int, str]
+    labels_by_channel: dict[str, tuple[str, ...]]
+
+
+@dataclass(frozen=True)
+class ChannelInfo:
+    """Available channel and measurement information from the acquisition log."""
+
+    channel: str
+    label: str
+    report_name: str
+    measurement_types: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -136,6 +149,49 @@ class ManifestData:
     screenshots_by_run: dict[int, list[Path]]
     saved_at_by_run: dict[int, str]
     manifest_id: str | None
+    conditions_by_run: dict[int, str]
+
+
+def _condition_from_mapping(data: dict[str, Any]) -> str:
+    """Extract the Load/Condition metadata from Acquiscope."""
+
+    valid_keys = {
+        "load/condition",
+        "loadcondition",
+        "condition/load",
+        "conditionload",
+        "condition",
+        "load",
+    }
+
+    for key, value in data.items():
+        normalized = (
+            str(key)
+            .strip()
+            .lower()
+            .replace("_", "")
+            .replace(" ", "")
+        )
+
+        if (
+            normalized in valid_keys
+            and value is not None
+            and str(value).strip()
+        ):
+            return str(value).strip()
+
+    return ""
+
+
+def condition_for_run(
+    run: int, dataset: MeasurementDataset, manifest: ManifestData
+) -> str:
+    """Prefer manifest metadata, then measurement log; support older files."""
+    return (
+        manifest.conditions_by_run.get(run)
+        or dataset.conditions_by_run.get(run)
+        or f"Run {run}"
+    )
 
 
 # ============================================================
@@ -160,7 +216,8 @@ def _find_log_in_dir(folder: Path) -> Path | None:
                     candidates.append(path.resolve())
             finally:
                 wb.close()
-        except Exception:
+        except (OSError, ValueError, TypeError, KeyError, EOFError) as exc:
+            print(f"Skipping unreadable workbook {path.name}: {exc}", file=sys.stderr)
             continue
 
     if len(candidates) == 1:
@@ -300,7 +357,8 @@ def load_measurements(path: Path) -> MeasurementDataset:
 
         records: dict[tuple[int, str, str], list[MeasurementRecord]] = defaultdict(list)
         channels: set[str] = set()
-
+        conditions_by_run: dict[int, str] = {}
+        labels_by_channel: dict[str, list[str]] = defaultdict(list)
         for row in rows:
             run_value = cell(row, "Run")
             source = cell(row, "Source 1")
@@ -317,6 +375,32 @@ def load_measurements(path: Path) -> MeasurementDataset:
                 run = int(float(run_value)) if isinstance(run_value, str) else int(run_value)
             except (ValueError, TypeError):
                 continue
+
+            condition = _condition_from_mapping(
+                {name: row[idx] for name, idx in lookup.items() if idx < len(row)}
+            )
+            if condition:
+                conditions_by_run.setdefault(run, condition)
+
+            # Extract channel labels from Acquiscope measurement log.
+            for source_column, label_column in (
+                ("Source 1", "Label 1"),
+                ("Source 2", "Label 2"),
+            ):
+                if source_column not in lookup or label_column not in lookup:
+                    continue
+
+                channel_value = cell(row, source_column)
+                label_value = cell(row, label_column)
+
+                if channel_value is None or label_value is None:
+                    continue
+
+                channel = str(channel_value).strip().upper()
+                label = str(label_value).strip()
+
+                if channel and label and label not in labels_by_channel[channel]:
+                    labels_by_channel[channel].append(label)
 
             source_name = str(source).strip().upper()
             measurement_name = str(measurement_type).strip().casefold()
@@ -340,9 +424,81 @@ def load_measurements(path: Path) -> MeasurementDataset:
             channels=channels,
             runs=runs,
             metadata=metadata,
+            conditions_by_run=conditions_by_run,
+            labels_by_channel={
+                channel: tuple(labels)
+                for channel, labels in labels_by_channel.items()
+            },
         )
     finally:
         wb.close()
+
+
+def discover_channels(
+    dataset: MeasurementDataset,
+    channel_labels: dict[str, str] | None = None,
+) -> list[ChannelInfo]:
+    """
+    Discover available oscilloscope channels and measurement types.
+
+    Discovery uses all measurement records in the acquisition log,
+    regardless of which Runs will be selected for the report.
+
+    Args:
+        dataset:
+            Measurement data loaded using load_measurements().
+
+        channel_labels:
+            Optional mapping of channel identifiers to user-defined
+            labels, for example {"CH1": "VOUT", "CH2": "IOUT"}.
+
+    Returns:
+        List of ChannelInfo objects, sorted by channel identifier.
+    """
+
+    # Use the latest non-empty label discovered in the measurement log.
+    labels = {
+        channel: values[-1]
+        for channel, values in dataset.labels_by_channel.items()
+        if values
+    }
+
+    # Explicit user-defined labels override automatically discovered labels.
+    labels.update(
+        {
+            channel.strip().upper(): label.strip()
+            for channel, label in (channel_labels or {}).items()
+        }
+    )
+
+    measurements_by_channel: dict[str, set[str]] = {}
+
+    for _, channel, measurement_type in dataset.records:
+        measurements_by_channel.setdefault(channel, set()).add(
+            measurement_type
+        )
+
+    discovered: list[ChannelInfo] = []
+
+    for channel in sorted(measurements_by_channel):
+        label = labels.get(channel, "")
+
+        report_name = label if label else channel
+
+        measurement_types = tuple(
+            sorted(measurements_by_channel[channel])
+        )
+
+        discovered.append(
+            ChannelInfo(
+                channel=channel,
+                label=label,
+                report_name=report_name,
+                measurement_types=measurement_types,
+            )
+        )
+
+    return discovered
 
 
 # ============================================================
@@ -359,18 +515,19 @@ def read_manifest(manifest_path: Path | None) -> ManifestData:
     repeated screenshot paths per run while preserving event order.
     """
     if manifest_path is None:
-        return ManifestData(screenshots_by_run={}, saved_at_by_run={}, manifest_id=None)
+        return ManifestData(screenshots_by_run={}, saved_at_by_run={}, manifest_id=None, conditions_by_run={})
 
     with manifest_path.open("r", encoding="utf-8") as fh:
         manifest = json.load(fh)
 
     if not isinstance(manifest, dict):
-        raise ValueError(f"Manifest JSON must be an object: {manifest_path}")
+        raise TypeError(f"Manifest JSON must be an object: {manifest_path}")
 
     base_dir = manifest_path.parent.resolve()
     screenshots: dict[int, list[Path]] = defaultdict(list)
     seen_per_run: dict[int, set[Path]] = defaultdict(set)
     saved_at_by_run: dict[int, str] = {}
+    conditions_by_run: dict[int, str] = {}
 
     for event in manifest.get("save_events", []):
         if not isinstance(event, dict):
@@ -380,6 +537,13 @@ def read_manifest(manifest_path: Path | None) -> ManifestData:
         except (KeyError, ValueError, TypeError):
             continue
 
+        condition = _condition_from_mapping(event)
+        for nested_key in ("run_metadata", "metadata"):
+            nested = event.get(nested_key)
+            if not condition and isinstance(nested, dict):
+                condition = _condition_from_mapping(nested)
+        if condition:
+            conditions_by_run[run] = condition
         saved_at = event.get("saved_at")
         if saved_at and run not in saved_at_by_run:
             saved_at_by_run[run] = str(saved_at)
@@ -414,6 +578,7 @@ def read_manifest(manifest_path: Path | None) -> ManifestData:
         screenshots_by_run=dict(screenshots),
         saved_at_by_run=saved_at_by_run,
         manifest_id=manifest.get("manifest_id"),
+        conditions_by_run=conditions_by_run,
     )
 
 
@@ -469,7 +634,7 @@ def lookup_value(
     return rec.value, rec.unit
 
 
-def build_number_format(value: int | float | None, unit: str) -> str:
+def build_number_format(value: float | None, unit: str) -> str:
     """
     Build an Excel number format preserving unit labels cleanly.
 
@@ -568,6 +733,10 @@ def generate_report(
         raise ValueError(f"Runs not found in measurement log: {unknown}")
 
     manifest_data = read_manifest(manifest_path)
+    assignments = [
+        RunAssignment(a.run, a.condition.strip() or condition_for_run(a.run, dataset, manifest_data))
+        for a in assignments
+    ]
     warnings: list[str] = []
 
     wb = Workbook()
@@ -576,7 +745,7 @@ def generate_report(
     ws.sheet_view.showGridLines = False
 
     total_cols = 2 + len(columns)
-    last_col_letter = get_column_letter(total_cols)
+    #last_col_letter = get_column_letter(total_cols)
 
     thin_side = Side(style="thin", color=COLOR_BORDER)
     light_side = Side(style="thin", color=COLOR_BORDER_LIGHT)
@@ -750,7 +919,11 @@ def generate_report(
         unit = detected_units.get(col_idx, col_def.default_unit)
         limit_value = criteria.get(col_def.header)
         if limit_value is not None:
-            crit_cell.value = limit_value
+            ws.cell(
+                row=criteria_row,
+                column=col_idx,
+                value=limit_value,
+            )
         crit_cell.number_format = build_number_format(limit_value, unit)
         crit_cell.font = Font(name="Calibri", size=10, bold=True, color=COLOR_CRITERIA_FG)
         crit_cell.alignment = Alignment(horizontal="right", vertical="center")
@@ -769,7 +942,11 @@ def generate_report(
             f'IF(COUNT({data_range})<>{expected_count},"NG",'
             f'IF({compare_expr},"OK","NG")))'
         )
-        res_cell.value = formula
+        ws.cell(
+            row=judgment_row,
+            column=col_idx,
+            value=formula,
+        )
         res_cell.font = Font(name="Calibri", size=10, bold=True)
         res_cell.alignment = Alignment(horizontal="center", vertical="center")
         judged_col_letters.append(col_letter)
@@ -834,9 +1011,25 @@ def generate_report(
         ws.column_dimensions[get_column_letter(col_idx)].width = 17
 
     ws.print_options.horizontalCentered = True
-    ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
+
+    ws.sheet_properties.pageSetUpPr = PageSetupProperties(
+        fitToPage=True
+    )
+
+    ws.page_setup.orientation = "portrait"
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
     ws.page_setup.fitToWidth = 1
     ws.page_setup.fitToHeight = 0
+
+    # Narrow print margins (inches)
+    ws.page_margins = PageMargins(
+        left=0.20,
+        right=0.20,
+        top=0.25,
+        bottom=0.25,
+        header=0.10,
+        footer=0.10,
+    )
 
     # --------------------------------------------------------
     # Oscilloscope Screenshots (2 per row below the table)
@@ -883,6 +1076,7 @@ def generate_report(
             ).font = Font(name="Calibri", size=10, italic=True, color="64748B")
         else:
             fig_number = 0
+
             for start_idx in range(0, len(screenshot_items), screenshots_per_row):
                 row_group = screenshot_items[start_idx : start_idx + screenshots_per_row]
                 max_height = 0
@@ -1013,7 +1207,8 @@ def ask_channel(label: str, available: set[str], default: str | None = None) -> 
 
 
 def ask_assignments(
-    runs: list[int], suggested_runs: list[int] | None = None
+    runs: list[int], suggested_runs: list[int] | None = None,
+    conditions: dict[int, str] | None = None,
 ) -> list[RunAssignment]:
     print("\nAvailable runs:", ", ".join(map(str, runs)))
     if suggested_runs:
@@ -1047,10 +1242,9 @@ def ask_assignments(
             print("Run is already assigned.")
             continue
 
-        condition = input("Evaluation condition: ").strip()
-        if not condition:
-            print("Evaluation condition cannot be blank.")
-            continue
+        default_condition = (conditions or {}).get(run, f"Run {run}")
+        condition = input(f"Evaluation condition [{default_condition}]: ").strip()
+        condition = condition or default_condition
 
         selected.append(RunAssignment(run=run, condition=condition))
         used.add(run)
@@ -1210,10 +1404,13 @@ def main(argv: list[str] | None = None) -> int:
 
     # 3. Resolve run assignments
     if args.runs:
+        manifest_data = read_manifest(manifest_path)
         assignments = [parse_assignment_arg(item) for item in args.runs]
     else:
         suggested = detect_best_runs(dataset, sources)
-        assignments = ask_assignments(dataset.runs, suggested_runs=suggested)
+        manifest_data = read_manifest(manifest_path)
+        defaults = {run: condition_for_run(run, dataset, manifest_data) for run in dataset.runs}
+        assignments = ask_assignments(dataset.runs, suggested_runs=suggested, conditions=defaults)
 
     # 4. Resolve judgment criteria (optional — blank leaves editable cells for Excel)
     criteria: dict[str, float | None] = {}
