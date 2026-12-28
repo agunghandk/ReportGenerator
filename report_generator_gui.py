@@ -22,9 +22,9 @@ import tkinter as tk
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+from typing import Literal
 
 import report_generator as rg
-
 
 # ============================================================
 # PURE STATE & VALIDATION HELPERS (testable without display)
@@ -40,6 +40,7 @@ class RunRowInfo:
     total_columns: int
     screenshot_names: tuple[str, ...]
     timestamp: str | None
+    condition: str
 
 
 @dataclass
@@ -93,6 +94,7 @@ def build_run_rows(
                 total_columns=len(columns),
                 screenshot_names=shots,
                 timestamp=loaded.manifest.saved_at_by_run.get(run),
+                condition=rg.condition_for_run(run, loaded.dataset, loaded.manifest),
             )
         )
     return rows
@@ -324,7 +326,7 @@ class ReportGeneratorApp:
         # --- 3. Run Assignments (Row 3, expandable) ---
         runs_box = ttk.LabelFrame(
             main,
-            text="3. Select Runs & Assign Names",
+            text="3. Select Runs & Review Conditions",
             padding=(8, 4),
             style="Section.TLabelframe",
         )
@@ -480,7 +482,7 @@ class ReportGeneratorApp:
 
         try:
             loaded = load_acquisition_folder(Path(raw_folder))
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, KeyError) as exc:
             self.loaded = None
             self.row_states = []
             self._render_empty_runs_placeholder()
@@ -543,7 +545,7 @@ class ReportGeneratorApp:
             state = RunRowState(
                 run=info.run,
                 selected=tk.BooleanVar(value=False),
-                name=tk.StringVar(value=""),
+                name=tk.StringVar(value=info.condition),
                 matched_count=info.matched_count,
                 total_columns=info.total_columns,
                 screenshot_label=shot_text,
@@ -594,10 +596,10 @@ class ReportGeneratorApp:
         self.rows_frame.columnconfigure(4, weight=1, minsize=160)  # Screenshot
         self.rows_frame.columnconfigure(5, weight=0, minsize=66)   # Order
 
-        headers = [
+        headers: list[tuple[str, Literal["center", "w"]]] = [
             ("Add", "center"),
             ("Run", "center"),
-            ("Run Name (Evaluation Condition)", "w"),
+            ("Evaluation Condition (auto-filled, editable)", "w"),
             ("Values", "center"),
             ("Screenshot", "w"),
             ("Order", "center"),
@@ -791,7 +793,7 @@ class ReportGeneratorApp:
                 overwrite=overwrite,
                 title=self.title_var.get().strip() or rg.DEFAULT_REPORT_TITLE,
             )
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
             messagebox.showerror("Report Generation Failed", str(exc))
             return
 
