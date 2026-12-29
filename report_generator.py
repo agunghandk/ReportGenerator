@@ -27,7 +27,8 @@ import json
 import math
 import sys
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,7 @@ from openpyxl.formatting.rule import CellIsRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.page import PageMargins
+from openpyxl.worksheet.pagebreak import Break
 from openpyxl.worksheet.properties import PageSetupProperties
 
 # ============================================================
@@ -136,6 +138,40 @@ class ChannelInfo:
     label: str
     report_name: str
     measurement_types: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class DynamicReportColumn:
+    """
+    Configuration for one dynamically selected report column.
+
+    channel:
+        Original oscilloscope channel identifier.
+
+    measurement_type:
+        Measurement type from Measurement_Log.
+
+    header:
+        User-defined Excel report column header.
+
+    comparison:
+        None, "upper", "lower", or "range".
+
+    lower_limit:
+        Lower judgment limit, if applicable.
+
+    upper_limit:
+        Upper judgment limit, if applicable.
+    """
+
+    channel: str
+    measurement_type: str
+    header: str
+
+    comparison: str | None = None
+
+    lower_limit: float | None = None
+    upper_limit: float | None = None
 
 
 @dataclass(frozen=True)
@@ -499,6 +535,265 @@ def discover_channels(
         )
 
     return discovered
+
+
+def build_dynamic_columns(
+    dataset: MeasurementDataset,
+    selections: list[tuple[str, str, str]],
+) -> tuple[DynamicReportColumn, ...]:
+    """
+    Build and validate dynamic report column configuration.
+
+    Each selection contains:
+        (channel, measurement_type, report_header)
+
+    Example:
+        ("CH1", "Maximum", "Vo Max")
+
+    The order of selections determines the Excel column order.
+
+    All available channel measurements are discovered from the
+    complete measurement log, regardless of selected Runs.
+    """
+
+    if not selections:
+        raise ValueError(
+            "At least one measurement column must be selected."
+        )
+
+    # Discover all available channel/measurement combinations.
+    available_measurements = {
+        (channel, measurement_type)
+        for _, channel, measurement_type in dataset.records
+    }
+
+    configured_columns: list[DynamicReportColumn] = []
+
+    used_measurements: set[tuple[str, str]] = set()
+    used_headers: set[str] = set()
+
+    for channel, measurement_type, header in selections:
+
+        # Normalize channel and measurement identifiers.
+        normalized_channel = channel.strip().upper()
+        normalized_measurement = measurement_type.strip().casefold()
+        normalized_header = header.strip()
+
+        # Validate channel.
+        if not normalized_channel:
+            raise ValueError(
+                "Channel identifier cannot be empty."
+            )
+
+        # Validate measurement type.
+        if not normalized_measurement:
+            raise ValueError(
+                f"Measurement type cannot be empty for {normalized_channel}."
+            )
+
+        # Validate report header.
+        if not normalized_header:
+            raise ValueError(
+                f"Report header cannot be empty for "
+                f"{normalized_channel} {measurement_type}."
+            )
+
+        measurement_key = (
+            normalized_channel,
+            normalized_measurement,
+        )
+
+        # Verify the measurement exists in the acquisition log.
+        if measurement_key not in available_measurements:
+            raise ValueError(
+                f"Measurement '{measurement_type}' is not available "
+                f"for channel {normalized_channel}."
+            )
+
+        # Prevent selecting the same measurement twice.
+        if measurement_key in used_measurements:
+            raise ValueError(
+                f"Duplicate measurement selection: "
+                f"{normalized_channel} {measurement_type}."
+            )
+
+        # Prevent duplicate Excel column headers.
+        header_key = normalized_header.casefold()
+
+        if header_key in used_headers:
+            raise ValueError(
+                f"Duplicate report column header: {normalized_header}."
+            )
+
+        configured_columns.append(
+            DynamicReportColumn(
+                channel=normalized_channel,
+                measurement_type=normalized_measurement,
+                header=normalized_header,
+            )
+        )
+
+        used_measurements.add(measurement_key)
+        used_headers.add(header_key)
+
+    return tuple(configured_columns)
+
+
+def configure_dynamic_judgments(
+    columns: tuple[DynamicReportColumn, ...],
+    judgments: dict[str, tuple[str | None, float | None, float | None]],
+) -> tuple[DynamicReportColumn, ...]:
+    """
+    Configure judgment settings for dynamic report columns.
+
+    judgments format:
+        {
+            "Vo Max": ("upper", None, 44.1),
+            "Vo Min": ("lower", -20.0, None),
+            "Io Max": ("upper", None, 1.3),
+            "Io Rated": ("upper", None, 0.36),
+            "Io RMS": (None, None, None),
+        }
+
+    Each tuple contains:
+        (comparison, lower_limit, upper_limit)
+
+    Supported comparisons:
+        None
+        "upper"
+        "lower"
+        "range"
+
+    Criteria values may be None, allowing users to enter
+    the limits directly in Excel later.
+    """
+
+    valid_comparisons = {
+        None,
+        "upper",
+        "lower",
+        "range",
+    }
+
+    configured: list[DynamicReportColumn] = []
+
+    available_headers = {
+        column.header for column in columns
+    }
+
+    # Reject judgment settings for nonexistent columns.
+    unknown_headers = set(judgments) - available_headers
+
+    if unknown_headers:
+        raise ValueError(
+            "Judgment configuration contains unknown columns: "
+            + ", ".join(sorted(unknown_headers))
+        )
+
+    for column in columns:
+
+        comparison, lower_limit, upper_limit = judgments.get(
+            column.header,
+            (None, None, None),
+        )
+
+        # Normalize comparison.
+        if comparison is not None:
+            comparison = comparison.strip().lower()
+
+            if comparison == "none":
+                comparison = None
+
+        if comparison not in valid_comparisons:
+            raise ValueError(
+                f"Invalid judgment type for '{column.header}': "
+                f"{comparison!r}"
+            )
+
+        # Validate numeric limits.
+        for limit_name, limit_value in (
+            ("lower", lower_limit),
+            ("upper", upper_limit),
+        ):
+            if (
+                limit_value is not None
+                and (
+                    isinstance(limit_value, bool)
+                    or not isinstance(limit_value, (int, float))
+                )
+            ):
+                raise ValueError(
+                    f"{column.header}: {limit_name} limit "
+                    "must be numeric."
+                )
+
+            if limit_value is not None and not isfinite(limit_value):
+                raise ValueError(
+                    f"{column.header}: {limit_name} limit "
+                    "must be finite."
+                )
+
+        # --------------------------------------------------
+        # No Judgment
+        # --------------------------------------------------
+
+        if comparison is None and (
+            lower_limit is not None or upper_limit is not None
+        ):
+            raise ValueError(
+                f"{column.header}: limits must be empty "
+                "when judgment is None."
+            )
+
+        # --------------------------------------------------
+        # Upper Limit
+        # --------------------------------------------------
+
+        elif comparison == "upper":
+
+            if lower_limit is not None:
+                raise ValueError(
+                    f"{column.header}: upper judgment "
+                    "must not have a lower limit."
+                )
+
+        # --------------------------------------------------
+        # Lower Limit
+        # --------------------------------------------------
+
+        elif comparison == "lower":
+
+            if upper_limit is not None:
+                raise ValueError(
+                    f"{column.header}: lower judgment "
+                    "must not have an upper limit."
+                )
+
+        # --------------------------------------------------
+        # Range
+        # --------------------------------------------------
+
+        elif (
+            comparison == "range"
+            and lower_limit is not None
+            and upper_limit is not None
+            and lower_limit > upper_limit
+        ):
+            raise ValueError(
+                f"{column.header}: lower limit cannot "
+                "exceed upper limit."
+            )
+
+        configured.append(
+            replace(
+                column,
+                comparison=comparison,
+                lower_limit=lower_limit,
+                upper_limit=upper_limit,
+            )
+        )
+
+    return tuple(configured)
 
 
 # ============================================================
@@ -932,9 +1227,9 @@ def generate_report(
         crit_ref = f"{col_letter}{criteria_row}"
 
         if col_def.comparison == "lower":
-            compare_expr = f"MIN({data_range})>{crit_ref}"
+            compare_expr = f"MIN({data_range})>={crit_ref}"
         else:
-            compare_expr = f"MAX({data_range})<{crit_ref}"
+            compare_expr = f"MAX({data_range})<={crit_ref}"
 
         # Leave result blank if the user has not yet entered a criteria value.
         formula = (
@@ -1498,3 +1793,325 @@ if __name__ == "__main__":
     except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
         print(f"\nError: {exc}", file=sys.stderr)
         raise SystemExit(1) from exc
+
+# ============================================================
+# DYNAMIC REPORT PATH (standalone GUI and future Acquiscope UI)
+# ============================================================
+
+def valid_measurement_count(dataset: MeasurementDataset, run: int) -> int:
+    """Count distinct, usable numeric channel/measurement combinations."""
+    return sum(
+        1 for (r, _channel, _measurement), matches in dataset.records.items()
+        if r == run and len(matches) == 1 and matches[0].status.upper() == "OK"
+        and isinstance(matches[0].value, (int, float))
+        and not isinstance(matches[0].value, bool)
+        and math.isfinite(matches[0].value)
+    )
+
+
+def preview_measurement(dataset: MeasurementDataset, run: int,
+                        column: DynamicReportColumn) -> tuple[int | float | None, str]:
+    """Return the same usable numeric value and unit used by the Excel export."""
+    value, unit = lookup_value(dataset, run, column.channel, column.measurement_type, [])
+    if value is not None and not math.isfinite(value):
+        return None, ""
+    return value, unit
+
+
+def preview_judgment(dataset: MeasurementDataset, assignments: list[RunAssignment],
+                     column: DynamicReportColumn) -> str:
+    """Preview judgment, or blank if no judgment or incomplete criteria."""
+    if column.comparison is None:
+        return ""
+    if column.comparison == "upper" and column.upper_limit is None:
+        return ""
+    if column.comparison == "lower" and column.lower_limit is None:
+        return ""
+    if column.comparison == "range" and (column.lower_limit is None or column.upper_limit is None):
+        return ""
+    lower_limit = column.lower_limit
+    upper_limit = column.upper_limit
+    values = [preview_measurement(dataset, a.run, column)[0] for a in assignments]
+    if not values or any(v is None for v in values):
+        return "NG"
+    numeric = [float(v) for v in values if v is not None]
+    if column.comparison == "upper" and upper_limit is not None:
+        ok = max(numeric) <= upper_limit
+    elif column.comparison == "lower" and lower_limit is not None:
+        ok = min(numeric) >= lower_limit
+    elif column.comparison == "range" and lower_limit is not None and upper_limit is not None:
+        ok = min(numeric) >= lower_limit and max(numeric) <= upper_limit
+    else:
+        raise ValueError(f"Invalid judgment: {column.comparison!r}")
+    return "OK" if ok else "NG"
+
+
+def discover_table_title_values(
+    log_path: Path, manifest_path: Path | None = None,
+) -> dict[str, list[str]]:
+    """Collect distinct nonblank DUT, Temperature and Vin from saved run metadata."""
+    values: dict[str, list[str]] = {"dut": [], "temperature": [], "vin": [], "phase": []}
+
+    def collect(mapping: dict[str, Any]) -> None:
+        for key, value in mapping.items():
+            normalized = str(key).strip().lower().replace("_", "").replace(" ", "")
+            if normalized in values and value is not None:
+                text = str(value).strip()
+                if text and text not in values[normalized]:
+                    values[normalized].append(text)
+
+    workbook = load_workbook(log_path, read_only=True, data_only=True)
+    try:
+        if "Run_Metadata" in workbook.sheetnames:
+            rows = workbook["Run_Metadata"].iter_rows(values_only=True)
+            headers = next(rows, None)
+            if headers:
+                for row in rows:
+                    collect({str(k): v for k, v in zip(headers, row) if k is not None})
+    finally:
+        workbook.close()
+
+    if manifest_path is not None and manifest_path.is_file():
+        with manifest_path.open("r", encoding="utf-8") as file:
+            payload = json.load(file)
+        if isinstance(payload, dict):
+            for event in payload.get("save_events", []):
+                if not isinstance(event, dict):
+                    continue
+                collect(event)
+                for field in ("metadata", "run_metadata"):
+                    nested = event.get(field)
+                    if isinstance(nested, dict):
+                        collect(nested)
+    return values
+
+
+def format_table_title(
+    number: str, dut: str, temperature: str, vin: str, phase: str, report_title: str,
+) -> str:
+    """Compose the printed title without empty placeholders or double spacing."""
+    number = number.strip()
+    if not number:
+        raise ValueError("Table Number cannot be empty.")
+    details = " ".join(part.strip() for part in (dut, temperature, vin, report_title) if part.strip())
+    return f"Table {number}. {details}" if details else f"Table {number}."
+
+
+def generate_dynamic_report(
+    log_path: Path, output_path: Path, assignments: list[RunAssignment],
+    columns: tuple[DynamicReportColumn, ...], manifest_path: Path | None = None,
+    *, overwrite: bool = False, title: str = DEFAULT_REPORT_TITLE,
+    include_screenshots: bool = True,
+    table_number: str = "1",
+    table_dut: str = "",
+    table_temperature: str = "",
+    table_vin: str = "",
+    table_phase: str = "",
+) -> list[str]:
+    """Export the same ordered rows, columns, limits and judgments as the GUI preview."""
+    if not assignments:
+        raise ValueError("Select at least one Run.")
+    if not columns:
+        raise ValueError("Configure at least one measurement column.")
+    if output_path.suffix.lower() != ".xlsx":
+        raise ValueError("Output file must end in .xlsx.")
+    if output_path.exists() and not overwrite:
+        raise FileExistsError(f"Output already exists: {output_path}")
+    dataset = load_measurements(log_path)
+    manifest = read_manifest(manifest_path)
+    validated = build_dynamic_columns(dataset, [
+        (c.channel, c.measurement_type, c.header) for c in columns
+    ])
+    columns = configure_dynamic_judgments(validated, {
+        c.header: (c.comparison, c.lower_limit, c.upper_limit) for c in columns
+    })
+    if any(a.run not in dataset.runs for a in assignments):
+        raise ValueError("Selected Runs must exist in the measurement log.")
+    if len({a.run for a in assignments}) != len(assignments):
+        raise ValueError("Duplicate Run selection.")
+    assignments = [RunAssignment(a.run, a.condition.strip() or condition_for_run(a.run, dataset, manifest))
+                   for a in assignments]
+    warnings: list[str] = []
+    wb = Workbook()
+    ws = wb.worksheets[0]
+    ws.title = "Evaluation Results"
+    ws.sheet_view.showGridLines = False
+    ncols = 2 + len(columns)
+    navy, pale, yellow, result_bg = "17365D", "DCEAF7", "FFF4D6", "E9F1F7"
+    edge = Side(style="thin", color="CBD5E1")
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=ncols)
+    cell = ws.cell(1, 1, title)
+    cell.fill = PatternFill("solid", fgColor=navy)
+    cell.font = Font(name="Aptos", size=15, bold=True, color="FFFFFF")
+    cell.alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 34
+    # Keep the report title banner unchanged in row 1.
+    # Row 2 intentionally has no instrument, log, or channel information.
+    ws.row_dimensions[2].height = 7
+    # Separate table title immediately above the table header (row 4).
+    table_title = format_table_title(
+        table_number, table_dut, table_temperature, table_vin, table_phase, title
+    )
+    ws.merge_cells(start_row=3, start_column=1, end_row=3, end_column=ncols)
+    title_cell = ws.cell(3, 1, table_title)
+    title_cell.font = Font(name="Aptos", size=11, bold=True, color=navy)
+    title_cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+    ws.row_dimensions[3].height = 36
+    headers = ["No.", "Evaluation Condition"] + [c.header for c in columns]
+    for idx, header in enumerate(headers, 1):
+        cell = ws.cell(4, idx, header)
+        cell.fill = PatternFill("solid", fgColor=pale)
+        cell.font = Font(name="Aptos", bold=True, color=navy)
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = Border(bottom=Side(style="medium", color=navy), left=edge, right=edge)
+    ws.row_dimensions[4].height = 30
+    for pos, assignment in enumerate(assignments, 1):
+        row = 4 + pos
+        ws.cell(row, 1, pos)
+        ws.cell(row, 2, assignment.condition)
+        for j, col in enumerate(columns, 3):
+            value, unit = lookup_value(dataset, assignment.run, col.channel, col.measurement_type, warnings)
+            if value is not None and not math.isfinite(value):
+                warnings.append(f"Run {assignment.run}, {col.channel} {col.measurement_type}: nonfinite value")
+                value = None
+            cell = ws.cell(row, j, value)
+            if value is not None:
+                cell.number_format = build_number_format(value, unit)
+            cell.alignment = Alignment(horizontal="right")
+        for j in range(1, ncols + 1):
+            cell = ws.cell(row, j)
+            cell.font = Font(name="Aptos", size=10)
+            cell.border = Border(bottom=edge, left=edge, right=edge)
+            if pos % 2 == 0:
+                cell.fill = PatternFill("solid", fgColor="F6F9FC")
+        ws.row_dimensions[row].height = 22
+    last_data = 4 + len(assignments)
+    lower_row, upper_row, judgment_row = last_data + 1, last_data + 2, last_data + 3
+    for row, label, color in ((lower_row, "Lower limit", yellow),
+                              (upper_row, "Upper limit", yellow),
+                              (judgment_row, "Judgment", result_bg)):
+        ws.cell(row, 2, label)
+        for j in range(1, ncols + 1):
+            cell = ws.cell(row, j)
+            cell.fill = PatternFill("solid", fgColor=color)
+            cell.border = Border(bottom=edge, left=edge, right=edge)
+            cell.font = Font(name="Aptos", size=10, bold=True,
+                             color="003399" if row != judgment_row else navy)
+        ws.row_dimensions[row].height = 24
+    for j, col in enumerate(columns, 3):
+        letter = get_column_letter(j)
+        if col.comparison in ("lower", "range") and col.lower_limit is not None:
+            ws.cell(lower_row, j, col.lower_limit)
+        if col.comparison in ("upper", "range") and col.upper_limit is not None:
+            ws.cell(upper_row, j, col.upper_limit)
+        if col.comparison is None:
+            continue
+        data_range = f"{letter}5:{letter}{last_data}"
+        lo, hi = f"{letter}{lower_row}", f"{letter}{upper_row}"
+        if col.comparison == "upper":
+            blank = f'{hi}=""'
+            check = f'MAX({data_range})<={hi}'
+        elif col.comparison == "lower":
+            blank = f'{lo}=""'
+            check = f'MIN({data_range})>={lo}'
+        else:
+            blank = f'OR({lo}="",{hi}="")'
+            check = f'AND(MIN({data_range})>={lo},MAX({data_range})<={hi})'
+        formula = (f'=IF({blank},"",IF(COUNT({data_range})<>{len(assignments)},"NG",'
+                   f'IF({check},"OK","NG")))')
+        ws.cell(judgment_row, j, formula)
+        target = f"{letter}{judgment_row}"
+        for word, bg, fg in (("OK", "E2EFDA", "1F6F3D"), ("NG", "FCE4D6", "9C0006")):
+            ws.conditional_formatting.add(target, CellIsRule(
+                operator="equal", formula=[f'"{word}"'],
+                fill=PatternFill("solid", fgColor=bg),
+                font=Font(bold=True, color=fg)))
+    ws.column_dimensions["A"].width = 8
+    ws.column_dimensions["B"].width = 25
+    for j in range(3, ncols + 1):
+        ws.column_dimensions[get_column_letter(j)].width = 18
+    ws.freeze_panes = None
+    ws.print_title_rows = "4:4"
+    for page_start in range(21, len(assignments) + 1, 20):
+        ws.row_breaks.append(Break(id=4 + page_start - 1))
+    ws.print_options.horizontalCentered = True
+    ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
+    ws.page_setup.orientation = "landscape" if ncols > 7 else "portrait"
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.page_margins = PageMargins(left=.2, right=.2, top=.25, bottom=.25,
+                                   header=.1, footer=.1)
+    # Screenshots are on a separate worksheet, independent of table pagination.
+    if include_screenshots and manifest_path is not None:
+        shots = [
+            (assignment, image_path)
+            for assignment in assignments
+            for image_path in manifest.screenshots_by_run.get(assignment.run, [])
+        ]
+        for assignment in assignments:
+            if not manifest.screenshots_by_run.get(assignment.run):
+                warnings.append(f"Run {assignment.run}: no screenshot associated in manifest")
+
+        wave = wb.create_sheet("Evaluation Waveforms", 1)
+        wave.sheet_view.showGridLines = False
+        wave.freeze_panes = None
+        wave.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
+        wave.page_setup.orientation = "portrait"
+        wave.page_setup.paperSize = wave.PAPERSIZE_A4
+        wave.page_setup.fitToWidth = 1
+        wave.page_setup.fitToHeight = 0
+        wave.page_margins = PageMargins(
+            left=0.20, right=0.20, top=0.25, bottom=0.25,
+            header=0.10, footer=0.10,
+        )
+        for col_num in range(1, 11):
+            wave.column_dimensions[get_column_letter(col_num)].width = 11.5
+        # Fixed layout: 2 images across, 4 rows per A4 page = 8 screenshots.
+        # Each image fits within a reserved 11-row band (165 pt at 15 pt/row).
+        # This prevents image anchors from crossing our explicit page breaks.
+        images_per_page = 6
+        groups_per_page = 3
+        band_rows = 18
+        page_rows = groups_per_page * band_rows
+        for index, (assignment, path) in enumerate(shots):
+            page_index, within_page = divmod(index, images_per_page)
+            group_index, side = divmod(within_page, 2)
+            image_row = 2 + page_index * page_rows + group_index * band_rows
+            image_col = 1 if side == 0 else 6
+            for row_num in range(image_row, image_row + band_rows):
+                wave.row_dimensions[row_num].height = 15
+            try:
+                image = ExcelImage(str(path))
+                scale = min(430 / image.width, 290 / image.height, 1.0)
+                image.width = max(1, round(image.width * scale))
+                image.height = max(1, round(image.height * scale))
+                wave.add_image(image, f"{get_column_letter(image_col)}{image_row}")
+                caption = wave.cell(
+                    image_row + 15, image_col,
+                    f"Fig {index + 1}. {assignment.condition}",
+                )
+                caption.font = Font(name="Aptos", size=9, bold=True, color=navy)
+                caption.alignment = Alignment(horizontal="left")
+            except (OSError, ValueError, TypeError) as exc:
+                warnings.append(f"Could not embed {path.name}: {exc}")
+        total_pages = max(1, math.ceil(len(shots) / images_per_page))
+        for page in range(total_pages):
+            first_row = 1 + page * page_rows
+            wave.cell(first_row, 1, "Evaluation Waveforms").font = Font(
+                name="Aptos", size=12, bold=True, color=navy,
+            )
+            if page > 0:
+                wave.row_breaks.append(Break(id=first_row - 1))
+        wave.print_area = f"A1:J{total_pages * page_rows}"
+
+    ws.print_area = f"A1:{get_column_letter(ncols)}{judgment_row}"
+    if warnings:
+        notes = wb.create_sheet("Review Notes")
+        notes.column_dimensions["A"].width = 110
+        notes.cell(1, 1, "Review before using this report")
+        for i, warning in enumerate(warnings, 2):
+            notes.cell(i, 1, warning)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(output_path)
+    return warnings
